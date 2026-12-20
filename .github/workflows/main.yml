@@ -1,0 +1,485 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strikecannon-jar
+          path: build/libs/*.jar
+
+package com.strikecannon;
+
+import net.minecraft.entity.TntEntity;
+import net.minecraft.entity.projectile.WitherSkullEntity;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.World;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public final class StrikeManager {
+    private static final class Task { int delay; final Runnable run; Task(int d, Runnable r) { delay = d; run = r; } }
+    private static final List<Task> TASKS = new ArrayList<>();
+    private static final double GOLDEN_ANGLE = 2.399963229728653;
+
+    public static void later(int ticks, Runnable r) { TASKS.add(new Task(ticks, r)); }
+
+    public static void tick() {
+        if (TASKS.isEmpty()) return;
+        List<Task> snapshot = new ArrayList<>(TASKS);
+        TASKS.clear();
+        for (Task t : snapshot) {
+            if (--t.delay <= 0) t.run.run(); else TASKS.add(t);
+        }
+    }
+
+    /** Ticks a TNT entity needs to free-fall `height` blocks (so it detonates right as it lands). */
+    private static int fallTicks(int height) {
+        double y = 0, vy = 0; int n = 0;
+        while (y > -height && n < 400) { vy -= 0.04; y += vy; vy *= 0.98; n++; }
+        return n;
+    }
+
+    /** NUKE: a filled disc of TNT dropped from high above, all landing on the same tick. */
+    public static void nuke(ServerWorld w, ServerPlayerEntity p, Vec3d t, int count, int radius, int height) {
+        int fuse = fallTicks(height);
+        double top = t.y + height;
+        for (int i = 0; i < count; i++) {
+            double r = radius * Math.sqrt((i + 0.5) / count);
+            double a = i * GOLDEN_ANGLE;
+            TntEntity tnt = new TntEntity(w, t.x + Math.cos(a) * r, top, t.z + Math.sin(a) * r, p);
+            tnt.setVelocity(Vec3d.ZERO);
+            tnt.setFuse(fuse);
+            w.spawnEntity(tnt);
+        }
+    }
+
+    /** STAB SHOT: a narrow column of explosions drilling straight down. */
+    public static void stabShot(ServerWorld w, ServerPlayerEntity p, Vec3d t, int steps) {
+        for (int i = 0; i < steps; i++) {
+            final double y = t.y - i * 3.0;
+            if (y < w.getBottomY()) break;
+            later(1 + i * 2, () -> w.createExplosion(null, t.x, y, t.z, 6.0f, World.ExplosionSourceType.TNT));
+        }
+    }
+
+    /** WITHER CANNON: a barrage of charged (blue) wither skulls raining on the target. */
+    public static void witherCannon(ServerWorld w, ServerPlayerEntity p, Vec3d t, int count, int radius, int height) {
+        double top = t.y + Math.min(height, 40);
+        for (int i = 0; i < count; i++) {
+            final double r = radius * Math.sqrt((i + 0.5) / count);
+            final double a = i * GOLDEN_ANGLE;
+            later(1 + i / 4, () -> {
+                WitherSkullEntity skull = new WitherSkullEntity(w, p, new Vec3d(0, -1.5, 0));
+                skull.setCharged(true);
+                skull.setPosition(t.x + Math.cos(a) * r, top, t.z + Math.sin(a) * r);
+                w.spawnEntity(skull);
+            });
+        }
+    }
+}
+
+package com.strikecannon.module;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Module {
+    public final String name, description;
+    public boolean enabled, open;
+    public final List<Setting> settings = new ArrayList<>();
+    public Module(String name, String description) { this.name = name; this.description = description; }
+}
+
+package com.strikecannon.module;
+
+public final class Modules {
+    public static final Module CANNON = new Module("Orbital Strike Cannon", "Fire at the block you look at");
+    public static final Setting.Mode MODE = new Setting.Mode("Mode", 0, "Nuke", "Stab Shot", "Wither Cannon");
+    public static final Setting.Number AMOUNT = new Setting.Number("Amount", 1, 500, 1, 150);
+    public static final Setting.Number RADIUS = new Setting.Number("Radius", 1, 40, 1, 12);
+    public static final Setting.Number HEIGHT = new Setting.Number("Height", 10, 250, 5, 60);
+    static { CANNON.settings.add(MODE); CANNON.settings.add(AMOUNT); CANNON.settings.add(RADIUS); CANNON.settings.add(HEIGHT); }
+    private Modules() {}
+}
+
+package com.strikecannon.module;
+
+public abstract class Setting {
+    public final String name;
+    protected Setting(String name) { this.name = name; }
+
+    public static class Number extends Setting {
+        public final double min, max, step; public double value;
+        public Number(String name, double min, double max, double step, double value) {
+            super(name); this.min = min; this.max = max; this.step = step; this.value = value;
+        }
+        public int asInt() { return (int) Math.round(value); }
+        public void setFromFraction(double f) {
+            double v = min + Math.max(0, Math.min(1, f)) * (max - min);
+            value = Math.max(min, Math.min(max, Math.round(v / step) * step));
+        }
+        public double fraction() { return (value - min) / (max - min); }
+    }
+
+    public static class Mode extends Setting {
+        public final String[] modes; public int index;
+        public Mode(String name, int index, String... modes) { super(name); this.modes = modes; this.index = index; }
+        public String get() { return modes[index]; }
+        public void cycle() { index = (index + 1) % modes.length; }
+    }
+}
+
+package com.strikecannon;
+
+import net.minecraft.network.RegistryByteBuf;
+import net.minecraft.network.codec.PacketCodec;
+import net.minecraft.network.packet.CustomPayload;
+import net.minecraft.util.Identifier;
+
+public record StrikePayload(int mode, double x, double y, double z, int count, int radius, int height) implements CustomPayload {
+    public static final Id<StrikePayload> ID = new Id<>(Identifier.of("strikecannon", "strike"));
+    public static final PacketCodec<RegistryByteBuf, StrikePayload> CODEC = PacketCodec.of(
+        (p, buf) -> {
+            buf.writeVarInt(p.mode); buf.writeDouble(p.x); buf.writeDouble(p.y); buf.writeDouble(p.z);
+            buf.writeVarInt(p.count); buf.writeVarInt(p.radius); buf.writeVarInt(p.height);
+        },
+        buf -> new StrikePayload(buf.readVarInt(), buf.readDouble(), buf.readDouble(), buf.readDouble(),
+                buf.readVarInt(), buf.readVarInt(), buf.readVarInt())
+    );
+    @Override public Id<? extends CustomPayload> getId() { return ID; }
+}
+
+package com.strikecannon;
+
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.text.Text;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+public class StrikeMod implements ModInitializer {
+    // ---- server-side safety limits (edit these before building) ----
+    public static final int MAX_TNT = 500, MAX_SKULLS = 100, MAX_STAB = 64;
+    public static final int COOLDOWN_TICKS = 40;
+    /** Who may fire: creative-mode players, plus anyone listed here by exact username. */
+    public static final boolean ALLOW_CREATIVE_PLAYERS = true;
+    public static final Set<String> ALLOWED_PLAYERS = Set.of(/* "YourUsername", "Friend" */);
+    /** Set true to let EVERY player fire (only for a private, trusted server). */
+    public static final boolean ALLOW_EVERYONE = false;
+
+    private final Map<UUID, Long> lastFire = new HashMap<>();
+
+    private static boolean mayFire(ServerPlayerEntity p) {
+        return ALLOW_EVERYONE
+            || (ALLOW_CREATIVE_PLAYERS && p.isCreative())
+            || ALLOWED_PLAYERS.contains(p.getName().getString());
+    }
+
+    @Override
+    public void onInitialize() {
+        PayloadTypeRegistry.playC2S().register(StrikePayload.ID, StrikePayload.CODEC);
+        ServerTickEvents.END_SERVER_TICK.register(server -> StrikeManager.tick());
+
+        ServerPlayNetworking.registerGlobalReceiver(StrikePayload.ID, (payload, ctx) -> {
+            ServerPlayerEntity player = ctx.player();
+            ServerWorld world = (ServerWorld) player.getEntityWorld();
+            if (!mayFire(player)) {
+                player.sendMessage(Text.literal("§cYou aren't allowed to fire the cannon."), true);
+                return;
+            }
+            long now = world.getTime();
+            if (now - lastFire.getOrDefault(player.getUuid(), -9999L) < COOLDOWN_TICKS) return;
+            lastFire.put(player.getUuid(), now);
+
+            Vec3d target = new Vec3d(payload.x(), payload.y(), payload.z());
+            if (player.getPos().distanceTo(target) > 400) return; // sanity check
+            int radius = MathHelper.clamp(payload.radius(), 1, 40);
+            int height = MathHelper.clamp(payload.height(), 10, 250);
+
+            switch (payload.mode()) {
+                case 0 -> StrikeManager.nuke(world, player, target, MathHelper.clamp(payload.count(), 1, MAX_TNT), radius, height);
+                case 1 -> StrikeManager.stabShot(world, player, target, MathHelper.clamp(payload.count(), 1, MAX_STAB));
+                case 2 -> StrikeManager.witherCannon(world, player, target, MathHelper.clamp(payload.count(), 1, MAX_SKULLS), radius, height);
+            }
+        });
+    }
+}
+
+package com.strikecannon.client.gui;
+
+import com.strikecannon.module.Module;
+import com.strikecannon.module.Modules;
+import com.strikecannon.module.Setting;
+import net.minecraft.client.gui.Click;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.input.KeyInput;
+import net.minecraft.text.Text;
+import org.lwjgl.glfw.GLFW;
+
+import java.util.List;
+
+/** Panel-style ClickGUI. Left click = toggle module, right click = expand settings, drag header to move. */
+public class ClickGui extends Screen {
+    private static final int W = 150, HEAD = 22, ROW = 20, SROW = 18;
+    private static final int ACCENT = 0xFF8A5CF6, ON = 0xFF5B3BB0, BG = 0xE6141418, BG2 = 0xE61E1E26;
+    private static int px = 40, py = 40;
+    private static final List<Module> MODULES = List.of(Modules.CANNON);
+
+    private boolean dragPanel; private int dragOx, dragOy;
+    private Setting.Number slider;
+
+    public ClickGui() { super(Text.literal("ClickGUI")); }
+
+    @Override public boolean shouldPause() { return false; }
+
+    @Override
+    public void render(DrawContext ctx, int mx, int my, float delta) {
+        ctx.fill(0, 0, width, height, 0x66000000);
+        int y = py;
+        ctx.fill(px, y, px + W, y + HEAD, ACCENT);
+        ctx.drawText(textRenderer, "Cannons", px + 8, y + 7, 0xFFFFFFFF, true);
+        y += HEAD;
+        for (Module m : MODULES) {
+            boolean hover = in(mx, my, px, y, W, ROW);
+            ctx.fill(px, y, px + W, y + ROW, m.enabled ? ON : (hover ? 0xE6202028 : BG));
+            ctx.drawText(textRenderer, m.name, px + 8, y + 6, m.enabled ? 0xFFFFFFFF : 0xFFBBBBBB, true);
+            ctx.drawText(textRenderer, m.open ? "-" : "+", px + W - 12, y + 6, 0xFFBBBBBB, true);
+            y += ROW;
+            if (m.open) {
+                for (Setting s : m.settings) {
+                    ctx.fill(px, y, px + W, y + SROW, BG2);
+                    if (s instanceof Setting.Number n) {
+                        ctx.fill(px, y, px + (int) (W * n.fraction()), y + SROW, 0x668A5CF6);
+                        ctx.drawText(textRenderer, n.name + ": " + n.asInt(), px + 10, y + 5, 0xFFFFFFFF, true);
+                    } else if (s instanceof Setting.Mode md) {
+                        ctx.drawText(textRenderer, md.name + ": " + md.get(), px + 10, y + 5, 0xFFFFFFFF, true);
+                    }
+                    y += SROW;
+                }
+            }
+        }
+        ctx.fill(px, y, px + W, y + 2, ACCENT);
+        int ty = py + HEAD;
+        for (Module m : MODULES) {
+            if (in(mx, my, px, ty, W, ROW)) ctx.drawText(textRenderer, m.description, px + W + 6, ty + 6, 0xFFCCCCCC, true);
+            ty += ROW + (m.open ? SROW * m.settings.size() : 0);
+        }
+    }
+
+    @Override
+    public boolean mouseClicked(Click click, boolean doubled) {
+        double mx = click.x(), my = click.y(); int button = click.button();
+        int y = py;
+        if (in(mx, my, px, y, W, HEAD) && button == 0) { dragPanel = true; dragOx = (int) mx - px; dragOy = (int) my - py; return true; }
+        y += HEAD;
+        for (Module m : MODULES) {
+            if (in(mx, my, px, y, W, ROW)) {
+                if (button == 0) m.enabled = !m.enabled;
+                else if (button == 1) m.open = !m.open;
+                return true;
+            }
+            y += ROW;
+            if (m.open) for (Setting s : m.settings) {
+                if (in(mx, my, px, y, W, SROW)) {
+                    if (s instanceof Setting.Number n) { slider = n; n.setFromFraction((mx - px) / W); }
+                    else if (s instanceof Setting.Mode md) md.cycle();
+                    return true;
+                }
+                y += SROW;
+            }
+        }
+        return super.mouseClicked(click, doubled);
+    }
+
+    @Override
+    public boolean mouseDragged(Click click, double dx, double dy) {
+        if (dragPanel) { px = (int) click.x() - dragOx; py = (int) click.y() - dragOy; return true; }
+        if (slider != null) { slider.setFromFraction((click.x() - px) / W); return true; }
+        return super.mouseDragged(click, dx, dy);
+    }
+
+    @Override
+    public boolean mouseReleased(Click click) {
+        dragPanel = false; slider = null;
+        return super.mouseReleased(click);
+    }
+
+    @Override
+    public boolean keyPressed(KeyInput input) {
+        if (input.key() == GLFW.GLFW_KEY_RIGHT_SHIFT) { close(); return true; }
+        return super.keyPressed(input);
+    }
+
+    private static boolean in(double mx, double my, int x, int y, int w, int h) { return mx >= x && mx < x + w && my >= y && my < y + h; }
+}
+
+package com.strikecannon.client;
+
+import com.strikecannon.StrikePayload;
+import com.strikecannon.client.gui.ClickGui;
+import com.strikecannon.module.Modules;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.text.Text;
+import net.minecraft.util.Identifier;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Vec3d;
+import org.lwjgl.glfw.GLFW;
+
+public class StrikeClient implements ClientModInitializer {
+    public static KeyBinding guiKey, fireKey;
+
+    @Override
+    public void onInitializeClient() {
+        KeyBinding.Category category = KeyBinding.Category.create(Identifier.of("strikecannon", "main"));
+        guiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.strikecannon.gui", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, category));
+        fireKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.strikecannon.fire", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_R, category));
+
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (guiKey.wasPressed()) if (mc.currentScreen == null) mc.setScreen(new ClickGui());
+            while (fireKey.wasPressed()) if (mc.currentScreen == null) fire(mc);
+        });
+    }
+
+    private void fire(MinecraftClient mc) {
+        if (mc.player == null || !Modules.CANNON.enabled) return;
+        HitResult hit = mc.player.raycast(256, 1.0f, false);
+        if (hit.getType() != HitResult.Type.BLOCK) { mc.player.sendMessage(Text.literal("§cLook at a block to target."), true); return; }
+        Vec3d pos = ((BlockHitResult) hit).getPos();
+        ClientPlayNetworking.send(new StrikePayload(Modules.MODE.index, pos.x, pos.y, pos.z,
+                Modules.AMOUNT.asInt(), Modules.RADIUS.asInt(), Modules.HEIGHT.asInt()));
+        mc.player.sendMessage(Text.literal("§dFiring: " + Modules.MODE.get()), true);
+    }
+}
+
+{
+  "schemaVersion": 1,
+  "id": "strikecannon",
+  "version": "${version}",
+  "name": "Strike Cannon",
+  "description": "Unstable SMP mod: ClickGUI (Right Shift) with an Orbital Strike Cannon module (Nuke, Stab Shot, Wither Cannon).",
+  "authors": ["You"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.strikecannon.StrikeMod"],
+    "client": ["com.strikecannon.client.StrikeClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.1",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
+
+{
+  "key.strikecannon.gui": "Open ClickGUI",
+  "key.strikecannon.fire": "Fire Cannon",
+  "key.category.strikecannon.main": "Strike Cannon"
+}
+
+plugins {
+    id 'fabric-loom' version "${loom_version}"
+}
+version = project.mod_version
+group = project.maven_group
+base { archivesName = project.archives_base_name }
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+}
+tasks.withType(JavaCompile).configureEach { options.release = 21 }
+java { withSourcesJar(); sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
+processResources {
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") { expand "version": project.version }
+}
+
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.2.1
+      - run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strikecannon-jar
+          path: build/libs/*.jar
+
+org.gradle.jvmargs=-Xmx2G
+minecraft_version=1.21.11
+yarn_mappings=1.21.11+build.4
+loader_version=0.18.4
+loom_version=1.14-SNAPSHOT
+fabric_version=0.141.1+1.21.11
+mod_version=1.0.0
+maven_group=com.strikecannon
+archives_base_name=strikecannon
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+
+# Strike Cannon (Fabric, Minecraft 1.21.11, Java 21)
+- Right Shift: open/close the ClickGUI (left-click toggles a module, right-click expands settings, drag the header to move)
+- R: fire the cannon at the block you're looking at (module must be enabled)
+- Modes: Nuke, Stab Shot, Wither Cannon
+- Install the jar + Fabric API on BOTH the server and the clients.
+- Who can fire: creative players or names in ALLOWED_PLAYERS (StrikeMod.java).
+
+## Building the jar
+Push this folder to GitHub -> Actions tab -> "build" run -> download the "strikecannon-jar" artifact.
+If the .github folder didn't upload, create the file .github/workflows/build.yml and paste the contents of build.yml.txt.
+Use the jar WITHOUT "-sources" in the name.
+
+pluginManagement {
+    repositories {
+        maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
