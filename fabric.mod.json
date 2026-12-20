@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "strikecannon",
+  "version": "${version}",
+  "name": "Strike Cannon",
+  "description": "Unstable SMP mod: ClickGUI (Right Shift) with an Orbital Strike Cannon module (Nuke, Stab Shot, Wither Cannon).",
+  "authors": ["You"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.strikecannon.StrikeMod"],
+    "client": ["com.strikecannon.client.StrikeClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.18.1",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
